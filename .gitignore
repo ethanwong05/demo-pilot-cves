@@ -1,0 +1,6 @@
+target/
+exports/
+*.log
+.idea/
+.vscode/
+.DS_Store

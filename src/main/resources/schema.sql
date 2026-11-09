@@ -1,0 +1,26 @@
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY,
+  username VARCHAR(64) NOT NULL,
+  password_md5 VARCHAR(32) NOT NULL,
+  role VARCHAR(16) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cards (
+  id INTEGER PRIMARY KEY,
+  owner_username VARCHAR(64) NOT NULL,
+  holder_name VARCHAR(128) NOT NULL,
+  pan_enc VARCHAR(128) NOT NULL,
+  cvv VARCHAR(4) NOT NULL,
+  expiry VARCHAR(5) NOT NULL,
+  brand VARCHAR(16) NOT NULL,
+  credit_limit DECIMAL(12,2) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS authorizations (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL,
+  amount DECIMAL(12,2) NOT NULL,
+  merchant VARCHAR(128) NOT NULL,
+  auth_code VARCHAR(12) NOT NULL,
+  status VARCHAR(16) NOT NULL
+);

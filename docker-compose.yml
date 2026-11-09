@@ -1,0 +1,31 @@
+# Run with: mvn package && docker compose up --build
+# All host ports are bound to 127.0.0.1 only.
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"   # API
+      - "127.0.0.1:8081:8081"   # actuator (intentionally unauthenticated)
+      - "127.0.0.1:5005:5005"   # JDWP debug (intentionally enabled)
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cardvault
+      SPRING_DATASOURCE_USERNAME: cardvault
+      SPRING_DATASOURCE_PASSWORD: CardVault#Demo2024
+    depends_on:
+      - postgres
+      - redis
+
+  postgres:
+    image: postgres:11.5
+    environment:
+      POSTGRES_DB: cardvault
+      POSTGRES_USER: cardvault
+      POSTGRES_PASSWORD: CardVault#Demo2024
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  # Session/cache tier (not used by the app code yet; present for the deploy SBOM)
+  redis:
+    image: redis:5.0.5
+    ports:
+      - "127.0.0.1:6379:6379"
