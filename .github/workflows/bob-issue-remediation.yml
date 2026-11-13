@@ -1,0 +1,1307 @@
+name: Bob Shell - CVE Remediation on Issue Creation
+
+# Fires the moment an issue is opened (or when the 'cve-remediation' label is
+# added later) and hands the issue to IBM Bob Shell in headless mode.
+#
+# Pipeline (modeled on highorbit25/concert-bob-remediate):
+#   1  : Bob researches the CVE(s), detects false positives, and opens a PR for true positives
+#   2A : Concert assessment state is re-tagged
+#          - PR opened       -> "Awaiting Verification" (issue closed if the PR covers every CVE in it)
+#          - false positive  -> "False positive"
+#   2  : DevOps approval gate (protected `devops-approval` environment) for true positives
+#   3  : Unit tests on the PR branch
+#   4  : Bob fixes failing tests (only when step 3 fails)
+#
+# Requires the local composite action at .github/actions/bob-shell.
+on:
+  issues:
+    types: [opened, labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "GitHub issue number to remediate"
+        required: false
+        type: number
+      skip_to_step:
+        description: "Skip to specific step (1=DevOps, 2=Approval Gate, 3=Unit Test, 4=Code Fix)"
+        required: false
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+        default: "1"
+      mode:
+        description: "Bob mode slug (built-in or custom mode defined in .bob/custom_modes.yaml)"
+        required: false
+        default: "devops-concert-shell-v2"
+        type: string
+      custom_prompt:
+        description: "Custom prompt for debugging (overrides default workflow)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: bob-remediation-${{ github.event.issue.number || inputs.issue_number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  # ============================================================================
+  # STEP 1: DevOps Concert Mode - Research CVE and Create PR
+  # ============================================================================
+  devops-cve-research:
+    name: "1: DevOps - Research CVE & Create PR"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: apikey-env # provides BOBSHELL_API_KEY, BOBSHELL_MCP_CONFIG, CONCERT_* values
+    if: |
+      github.event.inputs.custom_prompt == '' &&
+      ((github.event_name == 'issues' && github.event.action == 'opened') ||
+      (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'cve-remediation') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.skip_to_step == '1'))
+    outputs:
+      pr_number: ${{ steps.bob-devops.outputs.pr_number }}
+      pr_branch: ${{ steps.bob-devops.outputs.pr_branch }}
+      pr_url: ${{ steps.bob-devops.outputs.pr_url }}
+      issue_number: ${{ steps.get-issue.outputs.issue_number }}
+      false_positive_detected: ${{ steps.check-false-positive.outputs.false_positive_detected }}
+      base_branch: ${{ steps.determine-branch.outputs.branch }}
+      concert_url: ${{ steps.concert-link.outputs.url }}
+
+    steps:
+      - name: Determine Target Branch
+        id: determine-branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          echo "branch=${DEFAULT_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "🚀 Using ${DEFAULT_BRANCH} as the base branch"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.determine-branch.outputs.branch }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Get Issue Number
+        id: get-issue
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ISSUE: ${{ github.event.issue.number }}
+          INPUT_ISSUE: ${{ github.event.inputs.issue_number }}
+        run: |
+          if [[ "${EVENT_NAME}" == "issues" ]]; then
+            ISSUE_NUM="${EVENT_ISSUE}"
+          else
+            ISSUE_NUM="${INPUT_ISSUE}"
+          fi
+          if [[ ! "${ISSUE_NUM}" =~ ^[0-9]+$ ]]; then
+            echo "::error::An issue number is required (got '${ISSUE_NUM}')."
+            exit 1
+          fi
+          echo "issue_number=${ISSUE_NUM}" >> "$GITHUB_OUTPUT"
+          echo "📋 Processing Issue #${ISSUE_NUM}"
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Create Concert API Credentials File
+        env:
+          CONCERT_API_KEY: ${{ secrets.CONCERT_API_KEY }}
+          # Hostname and instance id may be stored as secrets or as variables.
+          CONCERT_HOSTNAME: ${{ secrets.CONCERT_HOSTNAME || vars.CONCERT_HOSTNAME }}
+          CONCERT_INSTANCE_ID: ${{ secrets.CONCERT_INSTANCE_ID || vars.CONCERT_INSTANCE_ID }}
+        run: |
+          # Values pasted into the GitHub UI often carry a trailing newline or space.
+          trim() { printf '%s' "$1" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+          CONCERT_API_KEY="$(trim "${CONCERT_API_KEY}")"
+          CONCERT_HOSTNAME="$(trim "${CONCERT_HOSTNAME}")"
+          CONCERT_INSTANCE_ID="$(trim "${CONCERT_INSTANCE_ID}")"
+
+          # Bob cannot query Concert without these, so stop here instead of letting
+          # it run against an empty hostname.
+          MISSING=""
+          [[ -n "${CONCERT_API_KEY}" ]] || MISSING+=" CONCERT_API_KEY"
+          [[ -n "${CONCERT_HOSTNAME}" ]] || MISSING+=" CONCERT_HOSTNAME"
+          [[ -n "${CONCERT_INSTANCE_ID}" ]] || MISSING+=" CONCERT_INSTANCE_ID"
+          if [[ -n "${MISSING}" ]]; then
+            echo "::error::Missing in the 'apikey-env' environment (as a secret or a variable):${MISSING}"
+            exit 1
+          fi
+
+          {
+            echo "CONCERT_API_KEY=\"${CONCERT_API_KEY}\""
+            echo "CONCERT_HOSTNAME=\"${CONCERT_HOSTNAME}\""
+            echo "CONCERT_INSTANCE_ID=\"${CONCERT_INSTANCE_ID}\""
+          } > .env
+          # Keep the credentials file out of any commit Bob makes.
+          grep -qxF '.env' .git/info/exclude || echo '.env' >> .git/info/exclude
+          echo "✅ Concert API credentials configured"
+
+      # Full Concert UI link, including the instance id, e.g.
+      # https://<host>/concert/#/concert-protect/environment-inventory/environments/<env-id>/cves?instance_id=<instance-id>
+      # The hostname and instance id have no hardcoded fallback: a fallback would
+      # print a plausible link even when the real configuration is missing.
+      - name: Build Concert Link
+        id: concert-link
+        env:
+          CONCERT_HOSTNAME: ${{ secrets.CONCERT_HOSTNAME || vars.CONCERT_HOSTNAME }}
+          CONCERT_INSTANCE_ID: ${{ secrets.CONCERT_INSTANCE_ID || vars.CONCERT_INSTANCE_ID }}
+          CONCERT_ENVIRONMENT_ID: ${{ vars.CONCERT_ENVIRONMENT_ID || '460ab38a-b3eb-49a2-9645-b80a7b4cd9e5' }}
+        run: |
+          trim() { printf '%s' "$1" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+          HOST="$(trim "${CONCERT_HOSTNAME}")"
+          INSTANCE="$(trim "${CONCERT_INSTANCE_ID}")"
+          if [[ -z "${HOST}" || -z "${INSTANCE}" ]]; then
+            echo "::warning::Concert hostname or instance id is not configured; no Concert link will be included."
+            echo "url=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          HOST="${HOST%/}"
+          if [[ "${HOST}" != http://* && "${HOST}" != https://* ]]; then
+            HOST="https://${HOST}"
+          fi
+          URL="${HOST}/concert/#/concert-protect/environment-inventory/environments/${CONCERT_ENVIRONMENT_ID}/cves?instance_id=${INSTANCE}"
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+          echo "🔗 Concert: ${URL}"
+
+      - name: Run Bob Shell - DevOps Concert Mode V2 (with False Positive Detection)
+        id: bob-devops
+        uses: ./.github/actions/bob-shell
+        with:
+          bobshell_api_key: ${{ secrets.BOBSHELL_API_KEY }}
+          bobshell_debug: true
+          mcp: ${{ secrets.BOBSHELL_MCP_CONFIG }}
+          chat_mode: ${{ inputs.mode || 'devops-concert-shell-v2' }}
+          prompt: |
+            Process GitHub issue #${{ steps.get-issue.outputs.issue_number }} with false positive detection.
+
+            Concert API credentials are available in the .env file in the repository root. Do not commit that file.
+
+            IMPORTANT BRANCH CONTEXT:
+            - Current base branch: ${{ steps.determine-branch.outputs.branch }}
+            - Create remediation branch FROM: ${{ steps.determine-branch.outputs.branch }}
+            - Pull request should TARGET: ${{ steps.determine-branch.outputs.branch }}
+            - This ensures changes are isolated to the correct branch
+            - Use the gh CLI (GH_TOKEN is set) to read the issue and to open the pull request.
+
+            Follow this workflow:
+            1. Fetch the issue details from https://github.com/${{ github.repository }}/issues/${{ steps.get-issue.outputs.issue_number }}
+
+            2. MANDATORY CVE Research - Cross-Reference Validation:
+               a. Query Concert API first (source .env for credentials: CONCERT_API_KEY, CONCERT_HOSTNAME, CONCERT_INSTANCE_ID)
+                  - GET /applications to find application ID
+                  - GET /sra/api/v1/vulnerability/cves/{CVE-ID} for CVE details
+                  - GET /software_composition/recommendations?package_name={package} for Concert recommendation
+
+               b. MANDATORY: Query NVD API for official CVE validation
+                  - curl -X GET "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId={CVE-ID}"
+                  - Extract: CVE description, CVSS score, severity, CWE
+                  - This is the PRIMARY external validation source
+
+               c. FALLBACK ONLY: If NVD API fails or returns incomplete data, query GitHub Advisory Database API
+                  - curl -X GET "https://api.github.com/advisories?cve_id={CVE-ID}" -H "Accept: application/vnd.github+json"
+                  - Extract: Package name, vulnerable versions, patched versions
+                  - Document that this was used as NVD fallback
+
+               d. FALLBACK ONLY: If both NVD and GitHub Advisory fail, query OSV API
+                  - curl -X POST "https://api.osv.dev/v1/query" with package/version data
+                  - Document that this was used as fallback
+
+               e. Validate consistency between Concert and external source (NVD preferred)
+               f. Select final remediation version based on Concert + NVD validation
+
+            3. FALSE POSITIVE DETECTION:
+               a. Analyze source code to determine if EACH CVE is a false positive
+               b. Use search_files to find package imports and vulnerable function calls
+               c. Read relevant files to understand usage patterns
+               d. Assess if vulnerable code paths are reachable for EACH CVE
+               e. Consider deployment context and security controls
+               f. Make determination for EACH CVE: FALSE POSITIVE or TRUE POSITIVE
+               g. If package has MULTIPLE CVEs, analyze each one independently
+
+            4. IF ALL CVEs ARE FALSE POSITIVES:
+               a. Create detailed comment on GitHub issue with analysis for EACH CVE
+               b. CRITICAL: Comment MUST include:
+                  - The heading "False Positive Analysis"
+                  - Package name and version at the top (e.g., "Package: requests 2.25.1")
+                  - A clear "False Positive CVEs" section listing ALL CVE IDs
+                  - Format: List each CVE clearly (e.g., "CVE-2023-32681", "CVE-2024-35195")
+               c. Include evidence for EACH CVE: file paths, code snippets, reasoning
+                  and end the comment with "View in Concert: ${{ steps.concert-link.outputs.url }}"
+               d. Do NOT create branch or PR
+               e. Do NOT print the PR_NUMBER, PR_BRANCH, or PR_URL lines
+               f. Do NOT update Concert assessment statuses yourself. The workflow does that after you finish.
+               g. Exit - Bob has commented on the issue
+
+            4b. IF ANY CVE IS A TRUE POSITIVE:
+               Follow the complete True Positive Package Remediation workflow in .bob/rules-devops-concert-shell-v2/2_complete_workflow_guide.xml
+
+               Key steps:
+               a. Create remediation branch (fix/cve-{CVE-ID}-{package-name})
+               b. Update package manifests
+               c. Verify package compatibility with dry-run validation
+               d. Commit changes
+               e. Push branch
+               f. Create pull request
+               g. Link PR to issue
+               h. Output PR metadata
+
+               IMPORTANT:
+               - Consider transitive dependencies when upgrading packages
+               - Always validate upgrades using ecosystem-specific dry-run commands
+               - Create PR as DRAFT if validation fails
+               - Document which CVEs are being fixed
+               - Note any false positive CVEs in PR description
+               - Do NOT update Concert assessment statuses yourself. The workflow does that after you finish.
+
+            5. Create a pull request with:
+               - PR Title: 🔒 Security Fix: CVE-{CVE-ID} - Upgrade {package} to {version}
+               - PR Description MUST include ALL these sections:
+                 * 🔒 Security Vulnerability Remediation
+                 * 🔍 Vulnerability Analysis (CVE, Type, Severity, CVSS, CWE, Description, Attack Vector, Impact)
+                 * 🔧 Changes Made (Package, From/To versions, File, Breaking Changes)
+                 * 📋 Remediation Strategy (Research Sources with URLs, Fix Rationale, Alternative Approaches)
+                 * 🎯 Concert API Analysis (Application, Recommendation, Risk Assessment)
+                 * 📊 Impact Assessment (Security Impact, Functional Impact, Compatibility)
+                 * ✅ Validation (Checklist including all API queries, dry-run verification, transitive dependency checks)
+                 * 📚 References (NVD URL, GitHub Advisory URL, Package Changelog, CWE URL, Concert Issue, and this Concert link: ${{ steps.concert-link.outputs.url }})
+               - The description MUST reference the issue (for example "Resolves #${{ steps.get-issue.outputs.issue_number }}")
+               - The description MUST name every CVE ID the PR fixes
+
+            CRITICAL REQUIREMENTS:
+            - You MUST perform false positive detection before any package changes
+            - You MUST query NVD API or GitHub Advisory API for every CVE - this is non-negotiable
+            - Only update package manifest files. Do NOT modify application code or tests
+            - If sources disagree, document the discrepancy and choose the safest version
+            - If uncertain about false positive, default to TRUE POSITIVE (safer)
+            - Link the PR to GitHub issue #${{ steps.get-issue.outputs.issue_number }} without commenting on the issue (TRUE POSITIVE only)
+
+            IMPORTANT OUTPUT REQUIREMENTS:
+            - For FALSE POSITIVE: Do NOT print PR_NUMBER, PR_BRANCH, or PR_URL. Just comment on the issue and exit.
+            - For TRUE POSITIVE: When finished, print these lines exactly, each on its own line:
+              PR_NUMBER: <number>
+              PR_BRANCH: <branch>
+              PR_URL: <url>
+          settings: ${{ vars.BOBSHELL_SETTINGS }}
+
+      - name: Check for False Positive Detection
+        id: check-false-positive
+        env:
+          PR_NUMBER: ${{ steps.bob-devops.outputs.pr_number }}
+        run: |
+          # No PR number means Bob did not open a PR (false positive).
+          if [[ -z "${PR_NUMBER}" || "${PR_NUMBER}" == "null" ]]; then
+            echo "false_positive_detected=true" >> "$GITHUB_OUTPUT"
+            echo "⚠️ False positive detected - no PR was created"
+          elif [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "false_positive_detected=false" >> "$GITHUB_OUTPUT"
+            echo "✅ True positive - PR #${PR_NUMBER} was created"
+          else
+            echo "::error::Bob returned a non-numeric PR_NUMBER."
+            exit 1
+          fi
+
+      - name: Validate PR Creation
+        if: steps.check-false-positive.outputs.false_positive_detected == 'false'
+        id: validate-pr
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.bob-devops.outputs.pr_number }}
+          PR_BRANCH: ${{ steps.bob-devops.outputs.pr_branch }}
+          PR_URL: ${{ steps.bob-devops.outputs.pr_url }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            // Verify PR exists via GitHub API
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+
+            core.info(`✅ Validated PR #${pr.number}`);
+            core.info(`   Branch: ${process.env.PR_BRANCH || pr.head.ref}`);
+            core.info(`   URL: ${process.env.PR_URL || pr.html_url}`);
+
+      - name: Add Approval Request Comment
+        if: steps.check-false-positive.outputs.false_positive_detected == 'false'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.bob-devops.outputs.pr_number }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              body: `## 🔐 DevOps Approval Required
+
+              This PR contains package upgrades to fix a security vulnerability.
+
+              **Next Steps:**
+              1. DevOps Engineer: Review the package changes in this PR
+              2. Approve the protected \`devops-approval\` environment in the workflow run
+
+              **To approve the workflow:** Open the current workflow run and use the **Review deployments** approval for the \`devops-approval\` environment
+
+              ⏸️ Workflow paused - waiting for environment approval
+
+              Once approved, workflow run will proceed to:
+              - Run unit tests
+              - Fix any failing tests if needed
+              - Request Software Lead review`
+            });
+
+      - name: Request DevOps Review
+        if: steps.check-false-positive.outputs.false_positive_detected == 'false'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.bob-devops.outputs.pr_number }}
+          DEVOPS_REVIEWERS: ${{ vars.DEVOPS_REVIEWERS }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            // DEVOPS_REVIEWERS is a JSON array of GitHub logins, e.g. ["octocat"].
+            const reviewers = JSON.parse(process.env.DEVOPS_REVIEWERS || '[]');
+            if (reviewers.length === 0) {
+              core.info('DEVOPS_REVIEWERS is not set; skipping reviewer request.');
+              return;
+            }
+            await github.rest.pulls.requestReviewers({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+              reviewers
+            });
+
+      - name: Add workflow metadata label
+        if: steps.check-false-positive.outputs.false_positive_detected == 'false'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.bob-devops.outputs.pr_number }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              labels: ['cve-remediation-workflow', 'pending-devops-review']
+            });
+
+      - name: Comment on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ steps.get-issue.outputs.issue_number }}
+        run: |
+          if [[ -n "${ISSUE_NUMBER}" ]]; then
+            gh issue comment "${ISSUE_NUMBER}" --repo "${{ github.repository }}" \
+              --body "Bob remediation failed. See the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details."
+          fi
+
+  # ============================================================================
+  # STEP 2A: Update Concert Assessment State (false positive or PR created)
+  # ============================================================================
+  # Re-tags the CVE assessments in Concert based on what Bob did:
+  #   - Bob opened a PR that references this issue -> "Awaiting Verification"
+  #   - Bob opened no PR and left a "False Positive Analysis" comment -> "False positive"
+  #
+  # An HTTP 2xx from the PATCH is NOT treated as proof. After the PATCH each
+  # assessment is read back from Concert, and the job only reports success (and
+  # only closes the issue) when Concert actually shows the new state. Anything
+  # else fails the job and says so on the issue.
+  update-concert-assessment:
+    name: "2A: Update Concert Assessment State"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: devops-cve-research
+    environment: apikey-env # provides CONCERT_API_KEY, CONCERT_HOSTNAME, CONCERT_INSTANCE_ID
+    if: needs.devops-cve-research.result == 'success'
+
+    steps:
+      - name: Update Concert assessment state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.devops-cve-research.outputs.issue_number }}
+          PR_NUMBER: ${{ needs.devops-cve-research.outputs.pr_number }}
+          CONCERT_API_KEY: ${{ secrets.CONCERT_API_KEY }}
+          # Hostname and instance id may be stored as secrets or as variables.
+          CONCERT_HOSTNAME: ${{ secrets.CONCERT_HOSTNAME || vars.CONCERT_HOSTNAME }}
+          CONCERT_INSTANCE_ID: ${{ secrets.CONCERT_INSTANCE_ID || vars.CONCERT_INSTANCE_ID }}
+          CONCERT_URL: ${{ needs.devops-cve-research.outputs.concert_url }}
+          # Built here, not in the script: a run script containing ${{ }} is compiled by
+          # GitHub into a single expression, which is capped at 21,000 characters.
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATUS_FALSE_POSITIVE: "False positive"
+          STATUS_PR_CREATED: "Awaiting Verification"
+          # Optional repository variables, for tenants whose Concert API paths differ
+          # from the defaults below ({CVE} is replaced with the CVE id).
+          CONCERT_LOOKUP_PATH: ${{ vars.CONCERT_LOOKUP_PATH }}
+          CONCERT_PATCH_PATH: ${{ vars.CONCERT_PATCH_PATH }}
+          CONCERT_PING_PATH: ${{ vars.CONCERT_PING_PATH }}
+          # Optional: exact Concert application name to match when assessments carry no
+          # GitHub issue link. If unset, an application whose name appears in the issue
+          # title/body is used.
+          CONCERT_APPLICATION_NAME: ${{ vars.CONCERT_APPLICATION_NAME }}
+        run: |
+          set -euo pipefail
+
+          PAGE_SIZE=50        # assessments requested per page
+          MAX_PAGES=10        # stop paging after this many pages
+          VERIFY_ATTEMPTS=6   # read-back attempts after the PATCH (ingestion may be asynchronous)
+          VERIFY_DELAY=10     # seconds between read-back attempts
+
+          # Values pasted into the GitHub UI often carry a trailing newline or space.
+          trim() { printf '%s' "$1" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+          CONCERT_API_KEY="$(trim "${CONCERT_API_KEY}")"
+          CONCERT_HOSTNAME="$(trim "${CONCERT_HOSTNAME}")"
+          CONCERT_INSTANCE_ID="$(trim "${CONCERT_INSTANCE_ID}")"
+
+          # API paths, from the Concert API reference (v3.1.0.1, "Vulnerabilities" group):
+          #   lookup: GET   /core/api/v2/cves/{cve_id}/assessments
+          #   patch : PATCH /ingestion/api/v1/vulnerability_assessments/cve/{cve_id}/application/{application_name}
+          #   ping  : GET   /core/api/v2/cves  (lists all CVEs)
+          # The reference lists these without a "/concert" prefix, while its Getting
+          # Started page says the full URL includes one. If you get 404s, set the
+          # repository variables below with the prefix (e.g. /concert/core/api/v2/...).
+          # {CVE} and {APP} are replaced with the CVE id and application name.
+          path_or_default() { # VALUE DEFAULT -> trimmed value, default if empty, leading slash
+            local v; v="$(trim "$1")"; v="${v:-$2}"
+            [[ "${v}" == /* ]] || v="/${v}"
+            printf '%s' "${v}"
+          }
+          LOOKUP_PATH="$(path_or_default "${CONCERT_LOOKUP_PATH:-}" '/core/api/v2/cves/{CVE}/assessments')"
+          PATCH_PATH="$(path_or_default "${CONCERT_PATCH_PATH:-}" '/ingestion/api/v1/vulnerability_assessments/cve/{CVE}/application/{APP}')"
+          PING_PATH="$(path_or_default "${CONCERT_PING_PATH:-}" '/core/api/v2/cves?page_size=1&page_number=1')"
+
+          echo "🔗 Concert: ${CONCERT_URL}"
+
+          # Every exit path is reported in the step summary and on the issue, so a
+          # skipped or unconfirmed Concert update is never silent.
+          #   skip: the Bob outcome does not qualify for an update. Exits 0 only when
+          #         no PR exists; if a PR exists the missing update is a failure.
+          #   fail: Concert could not be updated (exit 1)
+          report() {
+            {
+              echo "### Concert update"
+              echo
+              echo "- Issue: #${ISSUE_NUMBER}"
+              echo "- Result: $1"
+              echo "- Concert: ${CONCERT_URL}"
+              echo "- Run: ${RUN_URL}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          comment_not_changed() {
+            gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" \
+              --body "Concert assessment state was **NOT** changed: $1
+
+          View in Concert: ${CONCERT_URL}
+          Workflow run: ${RUN_URL}" || true
+            touch .concert-commented
+          }
+          skip() {
+            report "NOT changed - $1"
+            comment_not_changed "$1"
+            if [[ -n "${PR_NUMBER}" ]]; then
+              echo "::error::$1"
+              exit 1
+            fi
+            echo "::warning::$1"
+            exit 0
+          }
+          fail() {
+            echo "::error::$1"
+            report "FAILED - $1"
+            comment_not_changed "$1"
+            exit 1
+          }
+
+          # 0. Concert configuration must be present.
+          MISSING=""
+          [[ -n "${CONCERT_API_KEY}" ]] || MISSING+=" CONCERT_API_KEY"
+          [[ -n "${CONCERT_HOSTNAME}" ]] || MISSING+=" CONCERT_HOSTNAME"
+          [[ -n "${CONCERT_INSTANCE_ID}" ]] || MISSING+=" CONCERT_INSTANCE_ID"
+          if [[ -n "${MISSING}" ]]; then
+            fail "missing in the 'apikey-env' environment (as a secret or a variable):${MISSING}."
+          fi
+
+          API="${CONCERT_HOSTNAME%/}"
+          if [[ "${API}" != http://* && "${API}" != https://* ]]; then
+            API="https://${API}"
+          fi
+
+          # The Concert API reference documents "Authorization: C_API_KEY <key>". A secret
+          # that already starts with "C_API_KEY " is sent unchanged; otherwise the
+          # documented form is tried first and the key exactly as stored second (the
+          # reference workflows send it that way). The connectivity check below picks
+          # the form Concert accepts, and later calls reuse it.
+          AUTH_VALUES=("C_API_KEY ${CONCERT_API_KEY}" "${CONCERT_API_KEY}")
+          if [[ "${CONCERT_API_KEY}" == "C_API_KEY "* ]]; then
+            AUTH_VALUES=("${CONCERT_API_KEY}")
+          fi
+          AUTH_IDX=0
+          CODE=000
+          # concert_call OUT_FILE METHOD URL [extra curl args...] -> sets CODE
+          concert_call() {
+            local out="$1" method="$2" url="$3" code="000" i
+            shift 3
+            : > "${out}"
+            for (( i = AUTH_IDX; i < ${#AUTH_VALUES[@]}; i++ )); do
+              code="$(curl -sS --connect-timeout 20 --max-time 90 -o "${out}" -w '%{http_code}' \
+                -X "${method}" \
+                -H "Authorization: ${AUTH_VALUES[$i]}" -H "instanceId: ${CONCERT_INSTANCE_ID}" \
+                -H "Accept: application/json" "$@" "${url}" </dev/null || true)"
+              [[ "${code}" =~ ^[0-9]{3}$ ]] || code="000"
+              if [[ "${code}" != "401" && "${code}" != "403" ]]; then
+                AUTH_IDX=$i
+                break
+              fi
+            done
+            CODE="${code}"
+          }
+
+          # An assessment is linked to this GitHub issue when one of its issues has an
+          # issue_id equal to the issue number (or a URL ending in /issues/<number>).
+          # Assessments are selected by CVE, not by GitHub issue: the CVE ids come from
+          # the issue title/body. An assessment is per CVE + application, so every
+          # application Concert lists for the CVE is updated, unless the optional
+          # repository variable CONCERT_APPLICATION_NAME restricts it to one.
+          APPF="$(trim "${CONCERT_APPLICATION_NAME:-}")"
+
+          # Query-string variants for the assessments lookup, most to least specific.
+          # Concert answers HTTP 400 when it does not accept a parameter, so on a 400
+          # the lookup steps down to the next variant and remembers the one that works.
+          #   0: paging + sorting   1: paging only   2: no query string (single page)
+          LOOKUP_VARIANT=0
+          lookup_url() { # CVE PAGE
+            local base="${API}${LOOKUP_PATH//\{CVE\}/$1}"
+            case "${LOOKUP_VARIANT}" in
+              0) echo "${base}?page_number=$2&page_size=${PAGE_SIZE}&sort_by=age&sort_direction=asc" ;;
+              1) echo "${base}?page_number=$2&page_size=${PAGE_SIZE}" ;;
+              *) echo "${base}" ;;
+            esac
+          }
+
+          # lookup_cve CVE OUT_FILE
+          # Pages through all of the CVE's assessments and writes {"assessments":[...]} to OUT_FILE.
+          # Returns 1 if the first page cannot be fetched; sets LOOKUP_CODE.
+          lookup_cve() {
+            local cve="$1" out="$2" page=1 count ok
+            # If this CVE cannot be looked up at all, put the shared state back so one
+            # failing CVE does not leave later lookups on a degraded request form.
+            local variant_before="${LOOKUP_VARIANT}" auth_before="${AUTH_IDX}"
+            echo '{"assessments":[]}' > "${out}"
+            while (( page <= MAX_PAGES )); do
+              ok=false
+              while :; do
+                concert_call page.json GET "$(lookup_url "${cve}" "${page}")"
+                LOOKUP_CODE="${CODE}"
+                if [[ "${CODE}" -ge 200 && "${CODE}" -lt 300 ]] && jq -e . page.json >/dev/null 2>&1; then
+                  ok=true
+                  break
+                fi
+                if (( page == 1 )) && [[ "${CODE}" == "400" ]]; then
+                  echo "::warning::${cve}: Concert answered HTTP 400 (query variant ${LOOKUP_VARIANT}, Authorization form ${AUTH_IDX}): $(head -c 200 page.json | tr '\n' ' ' || true)"
+                  if (( LOOKUP_VARIANT < 2 )); then
+                    LOOKUP_VARIANT=$((LOOKUP_VARIANT + 1))
+                    echo "Retrying with query variant ${LOOKUP_VARIANT} (fewer parameters)."
+                    continue
+                  fi
+                  # Concert may answer 400, not 401, to an Authorization header in the
+                  # wrong form, so try the other form before giving up.
+                  if (( AUTH_IDX + 1 < ${#AUTH_VALUES[@]} )); then
+                    AUTH_IDX=$((AUTH_IDX + 1))
+                    LOOKUP_VARIANT=0
+                    echo "Retrying with the other Authorization form."
+                    continue
+                  fi
+                fi
+                break
+              done
+              if [[ "${ok}" != "true" ]]; then
+                if (( page == 1 )); then
+                  LOOKUP_VARIANT="${variant_before}"
+                  AUTH_IDX="${auth_before}"
+                  return 1
+                fi
+                echo "::warning::${cve}: lookup of page ${page} failed (HTTP ${CODE}); using the $((page - 1)) page(s) already fetched."
+                break
+              fi
+              jq -s '{assessments: ((.[0].assessments // []) + (.[1].assessments // []))}' "${out}" page.json > merged.json
+              mv merged.json "${out}"
+              count="$(jq '(.assessments // []) | length' page.json)"
+              if (( count == 0 )); then
+                break
+              fi
+              if (( count < PAGE_SIZE )); then
+                break # short page: that was the last one
+              fi
+              if (( LOOKUP_VARIANT >= 2 )); then
+                break # no paging parameters in use, so there is only one page to read
+              fi
+              page=$((page + 1))
+            done
+            return 0
+          }
+
+          # verify_status FINDINGS_ID STATUS FILE
+          # True when the assessment with that id, as returned by Concert, carries the
+          # status. The response schema is not assumed: any string value of the
+          # assessment is compared (case/punctuation-insensitive, so "False positive"
+          # also matches "false_positive").
+          verify_status() {
+            jq -e --arg fid "$1" --arg status "$2" '
+              def norm: ascii_downcase | gsub("[^a-z0-9]+"; "_");
+              [.assessments[]? | select(((.id // .findings_id) | tostring) == $fid)][0]
+              | select(. != null)
+              | any(.. | strings; norm == ($status | norm))' "$3" >/dev/null 2>&1
+          }
+
+          # 1. CVE IDs listed in the issue title and body.
+          ISSUE_JSON="$(gh issue view "${ISSUE_NUMBER}" --repo "${REPO}" --json title,body,comments)"
+          ISSUE_CVES="$(jq -r '.title, .body' <<<"${ISSUE_JSON}" | grep -oiE 'CVE-[0-9]{4}-[0-9]{4,}' | tr 'a-z' 'A-Z' | sort -u || true)"
+          if [[ -z "${ISSUE_CVES}" ]]; then
+            skip "no CVE IDs found in the issue title or body."
+          fi
+          CVE_TOTAL="$(grep -c . <<<"${ISSUE_CVES}" || true)"
+
+          # 2. Decide the target status and which CVEs it applies to.
+          LINKED=false
+          PR_URL=""
+          if [[ -n "${PR_NUMBER}" ]]; then
+            PR_JSON="$(gh pr view "${PR_NUMBER}" --repo "${REPO}" --json number,title,body,url,commits,closingIssuesReferences)"
+            PR_URL="$(jq -r '.url' <<<"${PR_JSON}")"
+            LINKED="$(jq -r --argjson n "${ISSUE_NUMBER}" --arg re "#${ISSUE_NUMBER}([^0-9]|\$)" \
+              '(any(.closingIssuesReferences[]?; .number == $n)) or ((.body // "") | test($re))' <<<"${PR_JSON}")"
+            if [[ "${LINKED}" != "true" ]]; then
+              skip "PR #${PR_NUMBER} does not reference issue #${ISSUE_NUMBER}."
+            fi
+            PR_TEXT="$(jq -r '.title, (.body // ""), (.commits[] | .messageHeadline, (.messageBody // ""))' <<<"${PR_JSON}")"
+            TARGET_CVES=""
+            while read -r CVE; do
+              if grep -qiF "${CVE}" <<<"${PR_TEXT}"; then TARGET_CVES+="${CVE}"$'\n'; fi
+            done <<<"${ISSUE_CVES}"
+            TARGET_CVES="${TARGET_CVES%$'\n'}"
+            if [[ -z "${TARGET_CVES}" ]]; then
+              skip "PR #${PR_NUMBER} names none of the CVEs in issue #${ISSUE_NUMBER}."
+            fi
+            STATUS="${STATUS_PR_CREATED}"
+            COMMENT="Remediation PR opened by Bob: ${PR_URL} (issue ${REPO}#${ISSUE_NUMBER}). Awaiting verification after merge and rescan."
+          else
+            # No PR: Bob must have left the "False Positive Analysis" comment its prompt
+            # requires. If it left neither, something went wrong upstream (for example
+            # the PR_NUMBER line was never printed), so this is a failure, not a skip.
+            if ! jq -e 'any(.comments[]?; .body | test("false positive analysis"; "i"))' <<<"${ISSUE_JSON}" >/dev/null; then
+              fail "Bob opened no PR and left no \"False Positive Analysis\" comment on the issue, so there is nothing to record in Concert. Check the step 1 logs."
+            fi
+            TARGET_CVES="${ISSUE_CVES}"
+            STATUS="${STATUS_FALSE_POSITIVE}"
+            COMMENT="Bob analyzed this CVE and found it to be a false positive. See https://github.com/${REPO}/issues/${ISSUE_NUMBER}"
+          fi
+
+          # 2b. Connectivity check against a documented endpoint. This separates "the
+          #     hostname, instance id or API key is wrong" from "the assessment
+          #     endpoint is wrong", and selects the Authorization form Concert accepts.
+          PING_NOTE="not accepted by Concert with any Authorization form"
+          for (( i = 0; i < ${#AUTH_VALUES[@]}; i++ )); do
+            PING_CODE="$(curl -sS --connect-timeout 20 --max-time 60 -o ping.json -w '%{http_code}' \
+              -H "Authorization: ${AUTH_VALUES[$i]}" -H "instanceId: ${CONCERT_INSTANCE_ID}" \
+              -H "Accept: application/json" "${API}${PING_PATH}" </dev/null || true)"
+            [[ "${PING_CODE}" =~ ^[0-9]{3}$ ]] || PING_CODE="000"
+            echo "🔌 Concert connectivity check, GET ${PING_PATH} (Authorization form ${i}): HTTP ${PING_CODE}"
+            if [[ "${PING_CODE}" -ge 200 && "${PING_CODE}" -lt 300 ]]; then
+              AUTH_IDX=$i
+              PING_NOTE="HTTP ${PING_CODE} OK (Authorization form ${i})"
+              break
+            fi
+            PING_NOTE="HTTP ${PING_CODE}: $(head -c 150 ping.json 2>/dev/null | tr '\n' ' ' || true)"
+          done
+          if [[ "${PING_NOTE}" != HTTP\ 2* ]]; then
+            echo "::warning::Concert connectivity check failed (GET ${PING_PATH}): ${PING_NOTE}. The hostname, instance id or API key may be wrong; the lookups below will probably fail too."
+          fi
+
+          # 3. Find the Concert assessment linked to this GitHub issue for each CVE.
+          : > entries.jsonl
+          UPDATED=""
+          PROBLEMS=""
+          while read -r CVE; do
+            if ! lookup_cve "${CVE}" lookup.json; then
+              echo "::warning::${CVE}: Concert lookup failed (HTTP ${LOOKUP_CODE})."
+              head -c 500 page.json 2>/dev/null || true; echo
+              PROBLEMS+="- ${CVE}: Concert lookup failed (HTTP ${LOOKUP_CODE}): $(head -c 200 page.json 2>/dev/null | tr '\n' ' ' || true)"$'\n'
+              continue
+            fi
+            echo "🔎 ${CVE}: Concert lookup HTTP ${LOOKUP_CODE}, $(jq '.assessments | length' lookup.json) assessment(s) fetched"
+            # One entry per application that Concert lists for this CVE (first assessment
+            # of each), optionally restricted to CONCERT_APPLICATION_NAME.
+            ENTRY="$(jq -c --arg appf "${APPF}" --arg cve "${CVE}" --arg status "${STATUS}" --arg comment "${COMMENT}" '
+              [.assessments[]?
+                | select((.id // .findings_id) != null and (.application_name // "") != ""
+                         and ($appf == "" or (.application_name | ascii_downcase) == ($appf | ascii_downcase)))]
+              | group_by(.application_name)[] | .[0]
+              | {findings_id: (.id // .findings_id), assessment_id: .assessment_id, application_id: .application_id,
+                 application_name: .application_name,
+                 cve: $cve, status: $status, comment: $comment}' lookup.json)"
+            if [[ -z "${ENTRY}" ]]; then
+              APPS_SEEN="$(jq -r '[.assessments[]?.application_name // empty] | unique | join(", ")' lookup.json)"
+              echo "::warning::${CVE}: no usable Concert assessment (applications Concert lists for it: ${APPS_SEEN:-none}; CONCERT_APPLICATION_NAME=${APPF:-<unset>}). Fields on the first assessment: $(jq -r '(.assessments[0] // {}) | keys | join(",")' lookup.json)"
+              PROBLEMS+="- ${CVE}: no Concert assessment found for it (applications Concert lists: ${APPS_SEEN:-none}; CONCERT_APPLICATION_NAME=${APPF:-<unset>})"$'\n'
+              continue
+            fi
+            echo "🎯 ${CVE}: updating $(grep -c . <<<"${ENTRY}") application(s): $(jq -r '.application_name' <<<"${ENTRY}" | tr '\n' ' ')"
+            echo "${ENTRY}" >> entries.jsonl
+            UPDATED+="${CVE}"$'\n'
+          done <<<"${TARGET_CVES}"
+          UPDATED="${UPDATED%$'\n'}"
+          PROBLEMS="${PROBLEMS%$'\n'}"
+
+          if [[ ! -s entries.jsonl ]]; then
+            fail "no Concert assessment could be matched to issue #${ISSUE_NUMBER}.
+          ${PROBLEMS}
+          Concert connectivity check (GET ${PING_PATH}): ${PING_NOTE}
+          Lookup path used: ${LOOKUP_PATH}. If the connectivity check passed but lookups fail with HTTP 400/404, this tenant probably serves the assessments under a different path or API version: set the repository variable CONCERT_LOOKUP_PATH (use {CVE} as the placeholder)."
+          fi
+
+          # 4. One PATCH per CVE + application (documented ingestion endpoint). The
+          #    reference lists Content-Type application/json-patch+json; if Concert
+          #    answers 400/415 to it, the same body is retried once as application/json.
+          #    Only entries Concert accepted are carried on to the read-back below.
+          : > patched.jsonl
+          HTTP_CODE=""
+          while IFS= read -r ENTRY; do
+            CVE="$(jq -r '.cve' <<<"${ENTRY}")"
+            APP="$(jq -r '.application_name // empty' <<<"${ENTRY}")"
+            if [[ -z "${APP}" ]]; then
+              PROBLEMS+="- ${CVE}: the Concert assessment has no application_name, so the PATCH URL cannot be built"$'\n'
+              continue
+            fi
+            BODY="$(jq -c '{status, comment}' <<<"${ENTRY}")"
+            PATCH_URL="${API}${PATCH_PATH//\{CVE\}/${CVE}}"
+            PATCH_URL="${PATCH_URL//\{APP\}/$(jq -rn --arg a "${APP}" '$a | @uri')}"
+            echo "PATCH ${CVE} (application ${APP}) body: ${BODY}"
+            for CT in "application/json-patch+json" "application/json"; do
+              concert_call concert-patch-response.json PATCH "${PATCH_URL}" \
+                -H "Content-Type: ${CT}" --data "${BODY}"
+              echo "PATCH ${CVE} HTTP ${CODE} (Content-Type ${CT})"
+              cat concert-patch-response.json 2>/dev/null || true; echo
+              if [[ "${CODE}" != "400" && "${CODE}" != "415" ]]; then break; fi
+            done
+            if [[ "${CODE}" -ge 200 && "${CODE}" -lt 300 ]]; then
+              HTTP_CODE="${CODE}"
+              echo "${ENTRY}" >> patched.jsonl
+            else
+              HINT=""
+              if [[ "${CODE}" == "403" ]]; then
+                HINT=" - the API key's Concert user lacks edit access to application '${APP}'; grant it in Concert access management, or set CONCERT_APPLICATION_NAME to restrict the update to an application it can edit"
+              fi
+              PROBLEMS+="- ${CVE} / ${APP}: Concert PATCH was rejected (HTTP ${CODE})${HINT}: $(head -c 200 concert-patch-response.json 2>/dev/null | tr '\n' ' ' || true)"$'\n'
+            fi
+          done < entries.jsonl
+          PROBLEMS="${PROBLEMS%$'\n'}"
+          if [[ ! -s patched.jsonl ]]; then
+            fail "Concert rejected every PATCH.
+          ${PROBLEMS}
+          PATCH path used: ${PATCH_PATH}. If this is a 404, this tenant may serve it under a /concert prefix: set the repository variable CONCERT_PATCH_PATH."
+          fi
+
+          # 5. Read each assessment back. A 2xx only means Concert accepted the request;
+          #    ingestion may be asynchronous, so retry for a short while.
+          VERIFIED=""
+          UNVERIFIED=""
+          while IFS= read -r ENTRY; do
+            CVE="$(jq -r '.cve' <<<"${ENTRY}")"
+            FID="$(jq -r '.findings_id' <<<"${ENTRY}")"
+            OK=false
+            for (( ATTEMPT = 1; ATTEMPT <= VERIFY_ATTEMPTS; ATTEMPT++ )); do
+              if lookup_cve "${CVE}" verify.json && verify_status "${FID}" "${STATUS}" verify.json; then
+                OK=true
+                break
+              fi
+              echo "⏳ ${CVE}: Concert does not show '${STATUS}' yet (attempt ${ATTEMPT}/${VERIFY_ATTEMPTS})"
+              if (( ATTEMPT < VERIFY_ATTEMPTS )); then sleep "${VERIFY_DELAY}"; fi
+            done
+            if [[ "${OK}" == "true" ]]; then
+              echo "✅ ${CVE}: Concert shows '${STATUS}'"
+              VERIFIED+="${CVE}"$'\n'
+            else
+              echo "::warning::${CVE}: Concert accepted the PATCH (HTTP ${HTTP_CODE}) but does not show '${STATUS}'. Assessment as returned by Concert:"
+              jq -c --arg fid "${FID}" '[.assessments[]? | select(((.id // .findings_id) | tostring) == $fid)][0]' verify.json | head -c 1000 || true
+              echo
+              UNVERIFIED+="${CVE}"$'\n'
+            fi
+          done < patched.jsonl
+          # A CVE may have been updated for several applications: it counts as confirmed
+          # only if none of its applications failed the read-back.
+          UNVERIFIED="$(grep . <<<"${UNVERIFIED}" | sort -u || true)"
+          VERIFIED="$(grep . <<<"${VERIFIED}" | sort -u | { grep -vxFf <(printf '%s\n' "${UNVERIFIED}") || true; } || true)"
+          VERIFIED_LIST="$(tr '\n' ' ' <<<"${VERIFIED}" | sed 's/ *$//')"
+          UNVERIFIED_LIST="$(tr '\n' ' ' <<<"${UNVERIFIED}" | sed 's/ *$//')"
+          VERIFIED_COUNT="$(grep -c . <<<"${VERIFIED}" || true)"
+
+          # 6. Report. Success is claimed, and the issue closed, only for what was confirmed.
+          if [[ -n "${VERIFIED}" && -z "${UNVERIFIED}" && -z "${PROBLEMS}" ]]; then
+            report "set to \`${STATUS}\` and confirmed in Concert for ${VERIFIED_LIST}"
+            if [[ -n "${PR_NUMBER}" && "${LINKED}" == "true" && "${VERIFIED_COUNT}" -eq "${CVE_TOTAL}" ]]; then
+              gh issue close "${ISSUE_NUMBER}" --repo "${REPO}" --reason completed \
+                --comment "Closing: PR ${PR_URL} references this issue and addresses all ${CVE_TOTAL} CVE(s) (${VERIFIED_LIST}). Concert assessment state confirmed as \"${STATUS}\". View in Concert: ${CONCERT_URL}"
+            elif [[ -n "${PR_NUMBER}" ]]; then
+              gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" \
+                --body "Concert assessment state confirmed as \"${STATUS}\" for: ${VERIFIED_LIST}. Issue left open because PR ${PR_URL} covers ${VERIFIED_COUNT} of the ${CVE_TOTAL} CVE(s) in it. View in Concert: ${CONCERT_URL}"
+            else
+              gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" \
+                --body "Concert assessment state confirmed as \"${STATUS}\" for: ${VERIFIED_LIST}. View in Concert: ${CONCERT_URL}"
+            fi
+            exit 0
+          fi
+
+          DETAIL=""
+          if [[ -n "${VERIFIED}" ]]; then
+            DETAIL+="- Confirmed as \"${STATUS}\" in Concert: ${VERIFIED_LIST}"$'\n'
+          fi
+          if [[ -n "${UNVERIFIED}" ]]; then
+            DETAIL+="- Sent to Concert (HTTP ${HTTP_CODE}) but the new state could NOT be confirmed: ${UNVERIFIED_LIST}"$'\n'
+          fi
+          if [[ -n "${PROBLEMS}" ]]; then
+            DETAIL+="- Not updated:"$'\n'"${PROBLEMS}"$'\n'
+          fi
+          report "INCOMPLETE - not every update was confirmed in Concert"
+          { echo "- Details:"; echo "${DETAIL}"; } >> "$GITHUB_STEP_SUMMARY"
+          gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" \
+            --body "The Concert assessment update for this issue is **incomplete**. The issue was left open.
+
+          ${DETAIL}
+          View in Concert: ${CONCERT_URL}
+          Workflow run: ${RUN_URL}" || true
+          touch .concert-commented
+          echo "::error::Concert assessment update incomplete (see the step summary)."
+          exit 1
+
+      - name: Comment on failure
+        # fail()/skip() already commented with the reason; this covers unexpected errors.
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ needs.devops-cve-research.outputs.issue_number }}
+          CONCERT_URL: ${{ needs.devops-cve-research.outputs.concert_url }}
+        run: |
+          if [[ ! -f .concert-commented ]]; then
+            gh issue comment "${ISSUE_NUMBER}" --repo "${{ github.repository }}" \
+              --body "Updating the Concert assessment state failed unexpectedly, so Concert was NOT changed. View in Concert: ${CONCERT_URL}. See the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details."
+          fi
+
+  # ============================================================================
+  # STEP 2: True Positive - DevOps Environment Approval Gate
+  # ============================================================================
+  devops-approval-gate:
+    name: "2: Pause for DevOps Approval"
+    runs-on: ubuntu-latest
+    needs: devops-cve-research
+    if: |
+      (needs.devops-cve-research.result == 'success' &&
+       needs.devops-cve-research.outputs.false_positive_detected != 'true') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.skip_to_step == '2')
+    environment:
+      name: devops-approval
+    outputs:
+      pr_number: ${{ needs.devops-cve-research.outputs.pr_number }}
+      pr_branch: ${{ needs.devops-cve-research.outputs.pr_branch }}
+
+    steps:
+      - name: Mark Approval Received
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.devops-cve-research.outputs.pr_number }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                name: 'pending-devops-review'
+              });
+            } catch (e) {
+              core.info(`Label may not exist: ${e.message}`);
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: `## ✅ DevOps Environment Approval Received!
+
+              🧪 Running the unit tests now...`
+            });
+
+  # ============================================================================
+  # STEP 3: Run Unit Tests After DevOps Approval
+  # ============================================================================
+  run-unit-tests-after-approval:
+    name: "3: Run Unit Tests"
+    runs-on: ubuntu-latest
+    needs: devops-approval-gate
+    if: |
+      (needs.devops-approval-gate.result == 'success') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.skip_to_step == '3')
+    outputs:
+      tests_passed: ${{ steps.run-tests.outputs.tests_passed }}
+      pr_number: ${{ needs.devops-approval-gate.outputs.pr_number }}
+      pr_branch: ${{ needs.devops-approval-gate.outputs.pr_branch }}
+
+    steps:
+      - name: Checkout PR Branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.devops-approval-gate.outputs.pr_branch }}
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: ${{ vars.TEST_JAVA_VERSION || '8' }}
+          cache: "maven"
+
+      - name: Run Java unit tests
+        id: run-java-tests
+        # Repo variable TEST_WORKING_DIRECTORY points at the Maven project (default: repo root).
+        working-directory: ${{ vars.TEST_WORKING_DIRECTORY || '.' }}
+        run: |
+          set +e
+          mvn clean test
+          TEST_EXIT_CODE=$?
+          set -e
+
+          if [[ $TEST_EXIT_CODE -eq 0 ]]; then
+            echo "tests_passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tests_passed=false" >> "$GITHUB_OUTPUT"
+          fi
+        continue-on-error: true
+
+      - name: Set test results
+        id: run-tests
+        env:
+          TESTS_PASSED: ${{ steps.run-java-tests.outputs.tests_passed }}
+        run: |
+          echo "tests_passed=${TESTS_PASSED:-false}" >> "$GITHUB_OUTPUT"
+
+      - name: Report Test Results
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.devops-approval-gate.outputs.pr_number }}
+          TESTS_PASSED: ${{ steps.run-tests.outputs.tests_passed }}
+          LEAD_REVIEWERS: ${{ vars.LEAD_REVIEWERS }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+            const testsPassed = process.env.TESTS_PASSED === 'true';
+
+            if (testsPassed) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                labels: ['pending-code-review']
+              });
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body: `## ✅ Unit Tests Passed!
+
+                All unit tests passed successfully after the package upgrade.
+
+                Ready for Software Lead review and approval for merge.`
+              });
+
+              const reviewers = JSON.parse(process.env.LEAD_REVIEWERS || '[]');
+              if (reviewers.length > 0) {
+                await github.rest.pulls.requestReviewers({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: prNumber,
+                  reviewers
+                });
+              }
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body: `## ❌ Unit Tests Failed
+
+                The unit tests failed after the package upgrade. Code changes are needed.
+
+                ⏳ Starting Bob code remediation...`
+              });
+            }
+
+  # ============================================================================
+  # STEP 4: Fix Failing Tests (if needed)
+  # ============================================================================
+  fix-failing-tests:
+    name: "4: Fix Failing Unit Tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: apikey-env # provides BOBSHELL_API_KEY, BOBSHELL_MCP_CONFIG
+    needs: run-unit-tests-after-approval
+    if: |
+      always() &&
+      ((needs.run-unit-tests-after-approval.result == 'success' &&
+        needs.run-unit-tests-after-approval.outputs.tests_passed == 'false') ||
+       (github.event_name == 'workflow_dispatch' && github.event.inputs.skip_to_step == '4'))
+
+    steps:
+      - name: Checkout PR Branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.run-unit-tests-after-approval.outputs.pr_branch }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Run Bob Shell - Vuln Remediation Mode
+        id: bob-remediation
+        uses: ./.github/actions/bob-shell
+        with:
+          bobshell_api_key: ${{ secrets.BOBSHELL_API_KEY }}
+          bobshell_debug: true
+          mcp: ${{ secrets.BOBSHELL_MCP_CONFIG }}
+          chat_mode: agent
+          prompt: |
+            Fix the failing unit tests in PR #${{ needs.run-unit-tests-after-approval.outputs.pr_number }}.
+
+            Follow this workflow:
+            1. Analyze the PR at https://github.com/${{ github.repository }}/pull/${{ needs.run-unit-tests-after-approval.outputs.pr_number }}
+            2. Understand what package was upgraded and why tests are failing
+            3. Run the unit tests locally to see the exact failures
+            4. Fix the code to work with the upgraded package
+            5. Verify all tests pass
+            6. Commit your fixes to the EXISTING PR branch: ${{ needs.run-unit-tests-after-approval.outputs.pr_branch }}
+            7. Push the changes
+            8. Add a comment to the PR documenting what was fixed
+
+            CRITICAL: Commit to branch "${{ needs.run-unit-tests-after-approval.outputs.pr_branch }}" - do NOT create a new branch!
+          settings: ${{ vars.BOBSHELL_SETTINGS }}
+
+      - name: Pull Latest Changes from PR Branch
+        env:
+          PR_BRANCH: ${{ needs.run-unit-tests-after-approval.outputs.pr_branch }}
+        run: |
+          git pull origin "${PR_BRANCH}"
+          echo "✅ Pulled latest changes from PR branch"
+
+      - name: Set up Java for verification
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: ${{ vars.TEST_JAVA_VERSION || '8' }}
+          cache: "maven"
+
+      - name: Verify Java Tests Now Pass
+        id: verify-java-tests
+        working-directory: ${{ vars.TEST_WORKING_DIRECTORY || '.' }}
+        run: |
+          mvn clean test
+        continue-on-error: true
+
+      - name: Set verification results
+        id: verify-tests
+        env:
+          OUTCOME: ${{ steps.verify-java-tests.outcome }}
+        run: |
+          if [[ "${OUTCOME}" == "success" ]]; then
+            echo "outcome=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "outcome=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report Remediation Results
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.run-unit-tests-after-approval.outputs.pr_number }}
+          TESTS_NOW_PASS: ${{ steps.verify-tests.outputs.outcome }}
+          LEAD_REVIEWERS: ${{ vars.LEAD_REVIEWERS }}
+          SWE_REVIEWERS: ${{ vars.SWE_REVIEWERS }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+            const testsNowPass = process.env.TESTS_NOW_PASS === 'success';
+
+            if (testsNowPass) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                labels: ['pending-code-review']
+              });
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body: `## ✅ Code Remediation Complete!
+
+                Bob has successfully fixed the failing unit tests. All tests now pass.
+
+                Ready for Software Lead review and approval for merge.`
+              });
+
+              const reviewers = JSON.parse(process.env.LEAD_REVIEWERS || '[]');
+              if (reviewers.length > 0) {
+                await github.rest.pulls.requestReviewers({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: prNumber,
+                  reviewers
+                });
+              }
+            } else {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                labels: ['needs-manual-fix']
+              });
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body: `## ⚠️ Additional Fixes May Be Needed
+
+                Bob attempted to fix the failing tests, but some tests may still be failing.
+                Manual intervention may be required.
+
+                Please review the changes and continue the remediation.`
+              });
+
+              const assignees = JSON.parse(process.env.SWE_REVIEWERS || '[]');
+              if (assignees.length > 0) {
+                await github.rest.issues.addAssignees({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: prNumber,
+                  assignees
+                });
+              }
+            }
+
+  # ============================================================================
+  # DEBUG JOB: Custom Prompt for Debugging
+  # ============================================================================
+  debug-custom-prompt:
+    name: "Debug: Custom Prompt"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: apikey-env # provides BOBSHELL_API_KEY, BOBSHELL_MCP_CONFIG, CONCERT_* values
+    if: |
+      github.event_name == 'workflow_dispatch' &&
+      github.event.inputs.custom_prompt != ''
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Create Concert API Credentials File
+        env:
+          CONCERT_API_KEY: ${{ secrets.CONCERT_API_KEY }}
+          # Hostname and instance id may be stored as secrets or as variables.
+          CONCERT_HOSTNAME: ${{ secrets.CONCERT_HOSTNAME || vars.CONCERT_HOSTNAME }}
+          CONCERT_INSTANCE_ID: ${{ secrets.CONCERT_INSTANCE_ID || vars.CONCERT_INSTANCE_ID }}
+        run: |
+          trim() { printf '%s' "$1" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+          CONCERT_API_KEY="$(trim "${CONCERT_API_KEY}")"
+          CONCERT_HOSTNAME="$(trim "${CONCERT_HOSTNAME}")"
+          CONCERT_INSTANCE_ID="$(trim "${CONCERT_INSTANCE_ID}")"
+
+          MISSING=""
+          [[ -n "${CONCERT_API_KEY}" ]] || MISSING+=" CONCERT_API_KEY"
+          [[ -n "${CONCERT_HOSTNAME}" ]] || MISSING+=" CONCERT_HOSTNAME"
+          [[ -n "${CONCERT_INSTANCE_ID}" ]] || MISSING+=" CONCERT_INSTANCE_ID"
+          if [[ -n "${MISSING}" ]]; then
+            echo "::error::Missing in the 'apikey-env' environment (as a secret or a variable):${MISSING}"
+            exit 1
+          fi
+
+          {
+            echo "CONCERT_API_KEY=\"${CONCERT_API_KEY}\""
+            echo "CONCERT_HOSTNAME=\"${CONCERT_HOSTNAME}\""
+            echo "CONCERT_INSTANCE_ID=\"${CONCERT_INSTANCE_ID}\""
+          } > .env
+          grep -qxF '.env' .git/info/exclude || echo '.env' >> .git/info/exclude
+          echo "✅ Concert API credentials configured"
+
+      - name: Run Bob Shell with Custom Prompt
+        id: bob-debug
+        uses: ./.github/actions/bob-shell
+        with:
+          bobshell_api_key: ${{ secrets.BOBSHELL_API_KEY }}
+          bobshell_debug: true
+          mcp: ${{ secrets.BOBSHELL_MCP_CONFIG }}
+          chat_mode: ${{ inputs.mode || 'devops-concert-shell-v2' }}
+          prompt: ${{ github.event.inputs.custom_prompt }}
+          settings: ${{ vars.BOBSHELL_SETTINGS }}
+
+      - name: Display Results
+        env:
+          CUSTOM_PROMPT: ${{ github.event.inputs.custom_prompt }}
+          BOB_SUMMARY: ${{ steps.bob-debug.outputs.summary }}
+        run: |
+          {
+            echo "## Bob Shell Debug Results"
+            echo
+            echo "### Custom Prompt Used:"
+            echo '```'
+            echo "${CUSTOM_PROMPT}"
+            echo '```'
+            echo
+            echo "### Bob Shell Response:"
+            echo '```'
+            echo "${BOB_SUMMARY}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
