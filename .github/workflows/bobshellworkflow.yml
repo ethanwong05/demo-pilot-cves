@@ -315,24 +315,62 @@ jobs:
       - name: Request DevOps Review
         if: steps.check-false-positive.outputs.false_positive_detected == 'false'
         uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.bob-devops.outputs.pr_number }}
+          DEVOPS_REVIEWERS: ${{ vars.DEVOPS_REVIEWERS }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const prNumber = ${{ steps.bob-devops.outputs.pr_number }};
-            await github.rest.pulls.requestReviewers({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber,
-              reviewers: ${{ vars.DEVOPS_REVIEWERS }}  // DevOps Team
-            });
+            const prNumber = Number(process.env.PR_NUMBER);
+            let reviewers = [];
+            try {
+              const envVal = (process.env.DEVOPS_REVIEWERS || '').trim();
+              if (envVal.startsWith('[') && envVal.endsWith(']')) {
+                reviewers = JSON.parse(envVal);
+              } else if (envVal) {
+                reviewers = envVal.split(',').map(s => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+              }
+            } catch (e) {
+              core.warning(`Error parsing DEVOPS_REVIEWERS: ${e.message}`);
+            }
+
+            if (reviewers.length === 0) {
+              core.info('DEVOPS_REVIEWERS is not set or empty; skipping reviewer request.');
+              return;
+            }
+
+            try {
+              const pr = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: prNumber
+              });
+              const prAuthor = pr.data.user ? pr.data.user.login : null;
+              const filteredReviewers = reviewers.filter(r => r && r !== prAuthor);
+              if (filteredReviewers.length === 0) {
+                core.info(`Skipping reviewer request: all configured reviewers match PR author (${prAuthor}).`);
+                return;
+              }
+              await github.rest.pulls.requestReviewers({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: prNumber,
+                reviewers: filteredReviewers
+              });
+              core.info(`Successfully requested review from: ${filteredReviewers.join(', ')}`);
+            } catch (err) {
+              core.warning(`Could not request DevOps reviewers for PR #${prNumber}: ${err.message}`);
+            }
 
       - name: Add workflow metadata label
         if: steps.check-false-positive.outputs.false_positive_detected == 'false'
         uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.bob-devops.outputs.pr_number }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const prNumber = ${{ steps.bob-devops.outputs.pr_number }};
+            const prNumber = Number(process.env.PR_NUMBER);
             await github.rest.issues.addLabels({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -961,11 +999,15 @@ jobs:
 
       - name: Report Test Results
         uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.devops-approval-gate.outputs.pr_number }}
+          TESTS_PASSED: ${{ steps.run-tests.outputs.tests_passed }}
+          LEAD_REVIEWERS: ${{ vars.LEAD_REVIEWERS }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const prNumber = Number(`${{ needs.devops-approval-gate.outputs.pr_number }}`.trim());
-            const testsPassed = '${{ steps.run-tests.outputs.tests_passed }}' === 'true';
+            const prNumber = Number((process.env.PR_NUMBER || '').trim());
+            const testsPassed = process.env.TESTS_PASSED === 'true';
 
             if (testsPassed) {
               await github.rest.issues.addLabels({
@@ -986,12 +1028,42 @@ jobs:
                 Ready for Software Lead review and approval for merge.`
               });
               
-              await github.rest.pulls.requestReviewers({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: prNumber,
-                reviewers: ${{ vars.LEAD_REVIEWERS }}
-              });
+              let reviewers = [];
+              try {
+                const envVal = (process.env.LEAD_REVIEWERS || '').trim();
+                if (envVal.startsWith('[') && envVal.endsWith(']')) {
+                  reviewers = JSON.parse(envVal);
+                } else if (envVal) {
+                  reviewers = envVal.split(',').map(s => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+                }
+              } catch (e) {
+                core.warning(`Error parsing LEAD_REVIEWERS: ${e.message}`);
+              }
+
+              if (reviewers.length > 0) {
+                try {
+                  const pr = await github.rest.pulls.get({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    pull_number: prNumber
+                  });
+                  const prAuthor = pr.data.user ? pr.data.user.login : null;
+                  const filteredReviewers = reviewers.filter(r => r && r !== prAuthor);
+                  if (filteredReviewers.length > 0) {
+                    await github.rest.pulls.requestReviewers({
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      pull_number: prNumber,
+                      reviewers: filteredReviewers
+                    });
+                    core.info(`Successfully requested lead review from: ${filteredReviewers.join(', ')}`);
+                  } else {
+                    core.info(`Skipping lead review request: all configured reviewers match PR author (${prAuthor}).`);
+                  }
+                } catch (err) {
+                  core.warning(`Could not request lead reviewers for PR #${prNumber}: ${err.message}`);
+                }
+              }
             } else {
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
@@ -1089,11 +1161,15 @@ jobs:
 
       - name: Report Remediation Results
         uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.run-unit-tests-after-approval.outputs.pr_number }}
+          VERIFY_OUTCOME: ${{ steps.verify-tests.outcome }}
+          LEAD_REVIEWERS: ${{ vars.LEAD_REVIEWERS }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const prNumber = Number(`${{ needs.run-unit-tests-after-approval.outputs.pr_number }}`.trim());
-            const testsNowPass = '${{ steps.verify-tests.outcome }}' === 'success';
+            const prNumber = Number((process.env.PR_NUMBER || '').trim());
+            const testsNowPass = process.env.VERIFY_OUTCOME === 'success';
 
             if (testsNowPass) {
               await github.rest.issues.addLabels({
@@ -1114,12 +1190,42 @@ jobs:
                 Ready for Software Lead review and approval for merge.`
               });
               
-              await github.rest.pulls.requestReviewers({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: prNumber,
-                reviewers: ${{ vars.LEAD_REVIEWERS }}
-              });
+              let reviewers = [];
+              try {
+                const envVal = (process.env.LEAD_REVIEWERS || '').trim();
+                if (envVal.startsWith('[') && envVal.endsWith(']')) {
+                  reviewers = JSON.parse(envVal);
+                } else if (envVal) {
+                  reviewers = envVal.split(',').map(s => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+                }
+              } catch (e) {
+                core.warning(`Error parsing LEAD_REVIEWERS: ${e.message}`);
+              }
+
+              if (reviewers.length > 0) {
+                try {
+                  const pr = await github.rest.pulls.get({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    pull_number: prNumber
+                  });
+                  const prAuthor = pr.data.user ? pr.data.user.login : null;
+                  const filteredReviewers = reviewers.filter(r => r && r !== prAuthor);
+                  if (filteredReviewers.length > 0) {
+                    await github.rest.pulls.requestReviewers({
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      pull_number: prNumber,
+                      reviewers: filteredReviewers
+                    });
+                    core.info(`Successfully requested lead review from: ${filteredReviewers.join(', ')}`);
+                  } else {
+                    core.info(`Skipping lead review request: all configured reviewers match PR author (${prAuthor}).`);
+                  }
+                } catch (err) {
+                  core.warning(`Could not request lead reviewers for PR #${prNumber}: ${err.message}`);
+                }
+              }
             } else {
               await github.rest.issues.addLabels({
                 owner: context.repo.owner,
